@@ -14,6 +14,7 @@ Open a picture and start browsing.
 ### Why FastViewer Lite?
 
 - Browse a folder with the arrow keys.
+- Automatically detects web links in images and screenshots. Hover to highlight a link, then click to open it in your default browser. Text recognition runs entirely on your Mac.
 - Move between images with ← and →. You don’t need to select multiple files in Finder first.
 - Quick to open, light on features you don’t need.
 - A minimal native macOS viewer for opening images quickly, without a full photo editor.
