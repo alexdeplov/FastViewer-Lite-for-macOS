@@ -924,6 +924,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
     
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        // Launch Services waits for an explicit reply before delivering the next
+        // open request to an already running application.
+        var reply: NSApplication.DelegateReply = .failure
+        defer { sender.reply(toOpenOrPrint: reply) }
+
         // Handle multiple files opened via "Open with"
         // Ensure window exists and is visible (reuse if already open)
         ensureWindow()
@@ -947,6 +952,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             }
             
             viewController?.loadImage(from: fileURL)
+            reply = .success
         }
     }
 
