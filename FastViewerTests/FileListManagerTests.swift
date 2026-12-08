@@ -615,11 +615,51 @@ final class FileListManagerTests: XCTestCase {
         let previousURL2 = fileListManager.moveToPrevious()
         XCTAssertEqual(previousURL2, file1, "Previous file should be file1")
     }
+
+    // MARK: - Finder sort settings (.DS_Store)
+
+    /// Builds a minimal .DS_Store-like byte stream holding one icvp blob record.
+    private func dsStoreBytes(recordName: String, arrangeBy: String) throws -> [UInt8] {
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: ["arrangeBy": arrangeBy], format: .binary, options: 0
+        )
+        func be32(_ value: Int) -> [UInt8] {
+            [UInt8((value >> 24) & 0xFF), UInt8((value >> 16) & 0xFF), UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF)]
+        }
+        var bytes: [UInt8] = Array(repeating: 0, count: 32)
+        let name = Array(recordName.utf16)
+        bytes += be32(name.count)
+        for unit in name { bytes += [UInt8(unit >> 8), UInt8(unit & 0xFF)] }
+        bytes += Array("icvp".utf8) + Array("blob".utf8) + be32(plist.count) + [UInt8](plist)
+        return bytes
+    }
+
+    func testDSStoreReaderReadsFolderRecordFromParentDSStore() throws {
+        // Finder stores view settings of e.g. ~/Downloads/Screenshots in ~/Downloads/.DS_Store
+        let folder = tempDirectory.appendingPathComponent("Screenshots")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let bytes = try dsStoreBytes(recordName: "Screenshots", arrangeBy: "dateAdded")
+        try Data(bytes).write(to: tempDirectory.appendingPathComponent(".DS_Store"))
+
+        let settings = DSStoreReader.sortSettings(forDirectoryAt: folder)
+        XCTAssertEqual(settings.order, .dateAdded)
+        XCTAssertFalse(settings.ascending, "Date sorts default to newest first")
+    }
+
+    func testDSStoreReaderPrefersFolderOwnDSStore() throws {
+        let folder = tempDirectory.appendingPathComponent("Screenshots")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(try dsStoreBytes(recordName: "Screenshots", arrangeBy: "dateAdded"))
+            .write(to: tempDirectory.appendingPathComponent(".DS_Store"))
+        try Data(try dsStoreBytes(recordName: ".", arrangeBy: "size"))
+            .write(to: folder.appendingPathComponent(".DS_Store"))
+
+        XCTAssertEqual(DSStoreReader.sortSettings(forDirectoryAt: folder).order, .size)
+    }
+
+    func testDSStoreReaderIgnoresRecordsOfOtherFiles() throws {
+        let bytes = try dsStoreBytes(recordName: "Other", arrangeBy: "dateAdded")
+        XCTAssertNil(DSStoreReader.settings(fromDSStoreBytes: bytes, recordName: "Screenshots"))
+        XCTAssertNil(DSStoreReader.settings(fromDSStoreBytes: bytes, recordName: "."))
+    }
 }
-
-
-
-
-
-
-

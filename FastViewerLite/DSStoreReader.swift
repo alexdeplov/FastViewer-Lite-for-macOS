@@ -46,51 +46,151 @@ struct FinderSortSettings {
 /// Folder-level settings use filename "." (length=1, UTF-16BE 0x002E).
 struct DSStoreReader {
 
-    /// Reads the .DS_Store file in the given directory and returns the Finder sort settings.
-    /// Returns name/ascending if the file doesn't exist or can't be parsed.
+    /// Returns the Finder sort settings for a directory, resolving them the way Finder does:
+    ///   1. "." records in the directory's own .DS_Store
+    ///   2. the directory's named record in its parent's .DS_Store (Finder often stores
+    ///      per-folder view settings there, e.g. for subfolders of ~/Downloads)
+    ///   3. Finder's global default view settings (com.apple.finder preferences)
+    ///   4. name, ascending
     static func sortSettings(forDirectoryAt directoryURL: URL) -> FinderSortSettings {
-        let dsStoreURL = directoryURL.appendingPathComponent(".DS_Store")
+        let directory = directoryURL.standardizedFileURL
 
-        guard let data = try? Data(contentsOf: dsStoreURL) else {
-            return FinderSortSettings(order: .name, ascending: true)
+        if let settings = settingsFromDSStore(
+            at: directory.appendingPathComponent(".DS_Store"),
+            recordName: "."
+        ) {
+            return settings
         }
 
-        let bytes = [UInt8](data)
+        let folderName = directory.lastPathComponent
+        let parentURL = directory.deletingLastPathComponent()
+        if !folderName.isEmpty, folderName != "/", parentURL.path != directory.path,
+           let data = try? Data(contentsOf: parentURL.appendingPathComponent(".DS_Store")) {
+            let bytes = [UInt8](data)
+            // Record names may be stored precomposed or decomposed (non-ASCII folder names).
+            var names = [folderName]
+            for variant in [folderName.precomposedStringWithCanonicalMapping,
+                            folderName.decomposedStringWithCanonicalMapping] where !names.contains(variant) {
+                names.append(variant)
+            }
+            for name in names {
+                if let found = settings(fromDSStoreBytes: bytes, recordName: name) {
+                    return found
+                }
+            }
+        }
+
+        if let settings = finderGlobalDefaultSettings() {
+            return settings
+        }
+
+        return FinderSortSettings(order: .name, ascending: true)
+    }
+
+    /// Parses sort settings for `recordName` ("." for the folder itself) from a .DS_Store file.
+    /// Returns nil when the file is missing or holds no view settings for that record.
+    static func settingsFromDSStore(at dsStoreURL: URL, recordName: String) -> FinderSortSettings? {
+        guard let data = try? Data(contentsOf: dsStoreURL) else { return nil }
+        return settings(fromDSStoreBytes: [UInt8](data), recordName: recordName)
+    }
+
+    /// Parses sort settings for `recordName` from raw .DS_Store bytes.
+    static func settings(fromDSStoreBytes bytes: [UInt8], recordName: String) -> FinderSortSettings? {
+        let prefix = recordPrefix(for: recordName)
 
         // Determine the active view mode so we read the correct sort record.
         // "Nlsv" = list view, "icnv" = icon, "clmv" = column, "Flwv" = gallery
-        let viewStyle = extractDotRecord_vstl(from: bytes)
+        let viewStyle = extractRecord_vstl(from: bytes, prefix: prefix)
+        let listColumn = extractRecord_lsvC(from: bytes, prefix: prefix)
+        let listAscending = extractRecord_lsvp(from: bytes, prefix: prefix)
 
-        if viewStyle == "Nlsv" {
+        if viewStyle == "Nlsv", let column = listColumn {
             // List view: sort column + direction stored in lsvC / lsvp
-            let order = extractDotRecord_lsvC(from: bytes).map { mapSortColumn($0) } ?? .name
-            let ascending = extractDotRecord_lsvp(from: bytes) ?? order.finderDefaultAscending
-            return FinderSortSettings(order: order, ascending: ascending)
+            let order = mapSortColumn(column)
+            return FinderSortSettings(order: order, ascending: listAscending ?? order.finderDefaultAscending)
         }
 
         // Icon / column / gallery view: sort stored as arrangeBy inside icvp plist blob
-        if let arrangeBy = extractDotRecord_icvp_arrangeBy(from: bytes) {
+        if let arrangeBy = extractRecord_icvp_arrangeBy(from: bytes, prefix: prefix) {
             let order = mapSortColumn(arrangeBy)
             return FinderSortSettings(order: order, ascending: order.finderDefaultAscending)
         }
 
         // View mode unknown or icvp unavailable — fall back to list view settings
-        let order = extractDotRecord_lsvC(from: bytes).map { mapSortColumn($0) } ?? .name
-        let ascending = extractDotRecord_lsvp(from: bytes) ?? order.finderDefaultAscending
-        return FinderSortSettings(order: order, ascending: ascending)
+        if let column = listColumn {
+            let order = mapSortColumn(column)
+            return FinderSortSettings(order: order, ascending: listAscending ?? order.finderDefaultAscending)
+        }
+
+        return nil
+    }
+
+    /// Reads Finder's default view settings ("Use as Defaults") from com.apple.finder preferences.
+    private static func finderGlobalDefaultSettings() -> FinderSortSettings? {
+        let domain = "com.apple.finder" as CFString
+        guard let standard = CFPreferencesCopyAppValue("StandardViewSettings" as CFString, domain)
+                as? [String: Any] else {
+            return nil
+        }
+        let viewStyle = CFPreferencesCopyAppValue("FXPreferredViewStyle" as CFString, domain) as? String
+
+        func listSettings() -> FinderSortSettings? {
+            let list = (standard["ExtendedListViewSettingsV2"] ?? standard["ListViewSettings"]) as? [String: Any]
+            guard let column = list?["sortColumn"] as? String else { return nil }
+            let order = mapSortColumn(column)
+            var ascending = order.finderDefaultAscending
+            if let columns = list?["columns"] as? [String: Any],
+               let info = columns[column] as? [String: Any],
+               let value = info["ascending"] as? Bool {
+                ascending = value
+            } else if let columns = list?["columns"] as? [[String: Any]],
+                      let info = columns.first(where: { $0["identifier"] as? String == column }),
+                      let value = info["ascending"] as? Bool {
+                ascending = value
+            }
+            return FinderSortSettings(order: order, ascending: ascending)
+        }
+
+        func arranged(_ key: String) -> FinderSortSettings? {
+            guard let settings = standard[key] as? [String: Any],
+                  let arrangeBy = settings["arrangeBy"] as? String,
+                  !arrangeBy.isEmpty, arrangeBy != "none", arrangeBy != "grid" else {
+                return nil
+            }
+            let order = mapSortColumn(arrangeBy)
+            return FinderSortSettings(order: order, ascending: order.finderDefaultAscending)
+        }
+
+        switch viewStyle {
+        case "Nlsv": return listSettings()
+        case "Flwv": return arranged("GalleryViewSettings")
+        default: return arranged("IconViewSettings")
+        }
     }
 
     // MARK: - Private
 
-    // The byte prefix for a "." filename record:
-    // filename_length = 1 (0x00000001) + filename = "." in UTF-16BE (0x002E)
-    private static let dotPrefix: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x00, 0x2E]
+    /// Byte prefix of a record: filename length in UTF-16 units (UInt32 BE) + filename in UTF-16BE.
+    /// Folder-level settings use the filename ".".
+    private static func recordPrefix(for name: String) -> [UInt8] {
+        let utf16 = Array(name.utf16)
+        let count = UInt32(utf16.count)
+        var prefix: [UInt8] = [
+            UInt8((count >> 24) & 0xFF), UInt8((count >> 16) & 0xFF),
+            UInt8((count >> 8) & 0xFF), UInt8(count & 0xFF),
+        ]
+        for unit in utf16 {
+            prefix.append(UInt8(unit >> 8))
+            prefix.append(UInt8(unit & 0xFF))
+        }
+        return prefix
+    }
 
-    /// Finds the "." record with structure ID "vstl" (view style)
+    /// Finds the record with structure ID "vstl" (view style)
     /// and reads the 4-byte FourCC value: "icnv", "Nlsv", "clmv", or "Flwv".
-    private static func extractDotRecord_vstl(from bytes: [UInt8]) -> String? {
+    private static func extractRecord_vstl(from bytes: [UInt8], prefix: [UInt8]) -> String? {
         let tag: [UInt8] = [0x76, 0x73, 0x74, 0x6C] // "vstl"
-        let pattern = dotPrefix + tag
+        let pattern = prefix + tag
         let typeMarker: [UInt8] = [0x74, 0x79, 0x70, 0x65] // "type"
 
         guard let i = findPattern(pattern, in: bytes) else { return nil }
@@ -107,12 +207,12 @@ struct DSStoreReader {
         return String(data: valueData, encoding: .ascii)
     }
 
-    /// Finds the "." record with structure ID "icvp" (icon view properties),
+    /// Finds the record with structure ID "icvp" (icon view properties),
     /// parses the blob as a binary plist, and returns the `arrangeBy` value.
     /// Returns nil if the record is missing, unparseable, or arrangeBy is "none".
-    private static func extractDotRecord_icvp_arrangeBy(from bytes: [UInt8]) -> String? {
+    private static func extractRecord_icvp_arrangeBy(from bytes: [UInt8], prefix: [UInt8]) -> String? {
         let tag: [UInt8] = [0x69, 0x63, 0x76, 0x70] // "icvp"
-        let pattern = dotPrefix + tag
+        let pattern = prefix + tag
         let blobMarker: [UInt8] = [0x62, 0x6C, 0x6F, 0x62] // "blob"
 
         guard let i = findPattern(pattern, in: bytes) else { return nil }
@@ -148,17 +248,17 @@ struct DSStoreReader {
         return arrangeBy
     }
 
-    /// Finds the "." record with structure ID "lsvC" (list view sort column)
+    /// Finds the record with structure ID "lsvC" (list view sort column)
     /// and reads the ustr payload as a UTF-16BE string.
-    private static func extractDotRecord_lsvC(from bytes: [UInt8]) -> String? {
-        // Full pattern: dotPrefix + "lsvC"
+    private static func extractRecord_lsvC(from bytes: [UInt8], prefix: [UInt8]) -> String? {
+        // Full pattern: record prefix + "lsvC"
         let tag: [UInt8] = [0x6C, 0x73, 0x76, 0x43] // "lsvC"
-        let pattern = dotPrefix + tag
+        let pattern = prefix + tag
         let ustrMarker: [UInt8] = [0x75, 0x73, 0x74, 0x72] // "ustr"
 
         guard let i = findPattern(pattern, in: bytes) else { return nil }
 
-        // After the pattern (10 bytes: 6 dot-prefix + 4 tag), expect data type
+        // After the pattern (record prefix + 4-byte tag), expect data type
         let typeOffset = i + pattern.count
         guard typeOffset + 4 <= bytes.count else { return nil }
 
@@ -192,11 +292,11 @@ struct DSStoreReader {
         return nil
     }
 
-    /// Finds the "." record with structure ID "lsvp" (list view sort ascending)
+    /// Finds the record with structure ID "lsvp" (list view sort ascending)
     /// and reads the bool payload.
-    private static func extractDotRecord_lsvp(from bytes: [UInt8]) -> Bool? {
+    private static func extractRecord_lsvp(from bytes: [UInt8], prefix: [UInt8]) -> Bool? {
         let tag: [UInt8] = [0x6C, 0x73, 0x76, 0x70] // "lsvp"
-        let pattern = dotPrefix + tag
+        let pattern = prefix + tag
         let boolMarker: [UInt8] = [0x62, 0x6F, 0x6F, 0x6C] // "bool"
 
         guard let i = findPattern(pattern, in: bytes) else { return nil }
